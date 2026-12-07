@@ -1,26 +1,36 @@
 """Pure-AST static safety gates for multi-database Django applications.
 
-Two gates catch routing bugs that Django's ``DATABASE_ROUTERS`` cannot intercept:
+Six gates catch migration and routing bugs that Django's ``DATABASE_ROUTERS``
+cannot intercept:
 
 ``atomic-using``
     Detects ``transaction.atomic(...)`` calls and parenthesis-less
     ``@transaction.atomic`` decorators without an explicit ``using=`` alias.
-    ``transaction.atomic`` never consults ``DATABASE_ROUTERS``; omitting ``using=``
-    silently opens the transaction on ``default``. Supports a per-file count
-    ratchet baseline so legacy debt can only shrink while new sites fail CI.
-
 ``bare-connection``
-    Detects ``from django.db import connection`` (and direct ``django.db.connection``
-    attribute access) in product code. Requires every allowlisted path to state a
-    non-empty written reason, reports vacuous allowlist entries that suppressed
-    nothing, counts files dropped by test/migration path exemptions, and scans
-    routed ``models.py`` files even when nested inside a ``tests/`` directory.
+    Detects ``from django.db import connection`` and ``django.db.connection``
+    attribute access with mandatory allowlist reasons and vacuity reporting.
+``runpython-model-import``
+    Rejects ``RunPython`` migrations that import concrete application or
+    ``django.contrib`` models at module scope instead of ``apps.get_model()``.
+``unbounded-backfill``
+    Diff-scoped to added migrations: detects unbounded queryset iteration,
+    comprehensions, and single-statement bulk writes lacking slice/batch bounds.
+``literal-default-alias``
+    Diff-scoped to authored lines: rejects bare ``"default"`` literals in the
+    five database-alias positions where ``DEFAULT_DB_ALIAS`` belongs.
+``tenant-runtime-default-alias``
+    Whole-tree semantic boundary for tenant-owned runtime code: rejects direct
+    pins to either ``"default"`` or ``DEFAULT_DB_ALIAS`` with AST-anchored site
+    identities for reviewed shared/control-plane exceptions and debt ratchets.
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import re
+import subprocess
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -516,10 +526,15 @@ def run_multi_db_gates(
     bare_connection_allowlist: Mapping[str, str] | Iterable[str] = (),
     fail_on_vacuous: bool = False,
     config: MultiDbConfig | None = None,
+    include_migration_and_runtime_gates: bool = False,
+    base: str | None = None,
+    literal_default_allowlist: Mapping[str, str] | None = None,
+    tenant_runtime_exceptions: Mapping[str, str] | None = None,
+    tenant_runtime_baseline: Mapping[str, str] | None = None,
 ) -> list[GateResult]:
-    """Run both multi-DB AST safety gates and return their results."""
+    """Run multi-DB AST safety gates and return their results."""
 
-    return [
+    results = [
         gate_atomic_using(
             root,
             baseline_path=atomic_baseline_path,
@@ -533,6 +548,731 @@ def run_multi_db_gates(
             config=config,
         ),
     ]
+    if include_migration_and_runtime_gates:
+        results.extend(
+            [
+                gate_runpython_model_import(root, config=config),
+                gate_unbounded_backfill(root, base=base, config=config),
+                gate_literal_default_alias(
+                    root,
+                    base=base,
+                    allowlist=literal_default_allowlist,
+                    config=config,
+                ),
+                gate_tenant_runtime_default_alias(
+                    root,
+                    exceptions=tenant_runtime_exceptions,
+                    baseline=tenant_runtime_baseline,
+                    config=config,
+                ),
+            ]
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Gate 3: runpython-model-import
+# ---------------------------------------------------------------------------
+
+
+def _local_app_packages(root: Path, cfg: MultiDbConfig) -> frozenset[str]:
+    packages: set[str] = set()
+    for name in cfg.search_paths:
+        base = root if name in ("", ".") else root / name
+        if not base.is_dir():
+            continue
+        for child in base.iterdir():
+            if not child.is_dir():
+                continue
+            if child.name.startswith(".") or child.name in cfg.excluded_dir_names:
+                continue
+            packages.add(child.name)
+    return frozenset(packages)
+
+
+def _references_run_python(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "RunPython":
+            return True
+        if isinstance(node, ast.Name) and node.id == "RunPython":
+            return True
+    return False
+
+
+def _is_application_model_import(
+    node: ast.ImportFrom,
+    app_packages: frozenset[str],
+) -> bool:
+    if node.level and node.level > 0:
+        return node.module is None or node.module == "models" or node.module.endswith(".models")
+    module = node.module or ""
+    if not (module == "models" or module.endswith(".models")):
+        return False
+    head = module.split(".", 1)[0]
+    if head in app_packages:
+        return True
+    return module.startswith("django.contrib.")
+
+
+def gate_runpython_model_import(
+    root: Path,
+    *,
+    config: MultiDbConfig | None = None,
+) -> GateResult:
+    """Reject ``RunPython`` migrations that import application models directly."""
+
+    cfg = config or MultiDbConfig()
+    app_packages = _local_app_packages(root, cfg)
+    result = GateResult(gate="runpython-model-import")
+
+    for path in iter_python_sources(root, cfg):
+        rel = relative_path(path, root)
+        if not is_migration_path(rel) or path.name == "__init__.py":
+            continue
+        result.scanned_files += 1
+        tree = parse_source(path)
+        if tree is None or not _references_run_python(tree):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if not _is_application_model_import(node, app_packages):
+                continue
+            imported = ", ".join(alias.name for alias in node.names)
+            result.findings.append(
+                Finding(
+                    gate="runpython-model-import",
+                    path=rel,
+                    line=node.lineno,
+                    message=(
+                        f"migration references RunPython and imports application "
+                        f"model(s) `{imported}` directly"
+                    ),
+                    remediation=(
+                        'resolve models from frozen migration state via '
+                        '`apps.get_model("<app>", "<Model>")` inside the RunPython callable.'
+                    ),
+                )
+            )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Git diff helpers + Gate 4: unbounded-backfill (diff-scoped)
+# ---------------------------------------------------------------------------
+
+UNBOUNDED_BULK_WRITES: frozenset[str] = frozenset(
+    {"update", "delete", "bulk_update", "bulk_create"}
+)
+UNBOUNDED_QUERYSET_PRODUCERS: frozenset[str] = frozenset(
+    {"all", "filter", "exclude", "iterator", "only", "defer", "values", "values_list"}
+)
+BATCHING_KEYWORDS: frozenset[str] = frozenset({"batch_size", "chunk_size"})
+
+DEFAULT_ALIAS_LITERAL = "default"
+ALIAS_ATTRIBUTE_TAILS: frozenset[str] = frozenset({"db", "alias", "_db", "db_alias"})
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,(?P<count>\d+))? @@")
+
+
+def _git(args: Sequence[str], root: Path) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise MultiDbSafetyError(
+            "git " + " ".join(args) + " failed: " + (completed.stderr.strip() or "unknown error")
+        )
+    return completed.stdout
+
+
+def _path_in_config_roots(rel: str, cfg: MultiDbConfig) -> bool:
+    if not rel.endswith(".py"):
+        return False
+    if "." in cfg.search_paths or "" in cfg.search_paths:
+        return True
+    head = rel.split("/", 1)[0]
+    return head in cfg.search_paths
+
+
+def added_migration_files(
+    base: str,
+    root: Path,
+    *,
+    config: MultiDbConfig | None = None,
+) -> list[str]:
+    """Return migration files added since ``base`` (plus untracked migrations)."""
+
+    cfg = config or MultiDbConfig()
+    output = _git(["diff", "--name-only", "--diff-filter=A", f"{base}...HEAD"], root)
+    untracked = _git(["ls-files", "--others", "--exclude-standard"], root)
+    candidates = set(output.split()) | set(untracked.split())
+    return sorted(
+        rel
+        for rel in candidates
+        if _path_in_config_roots(rel, cfg)
+        and is_migration_path(rel)
+        and not rel.endswith("/__init__.py")
+    )
+
+
+def _chain_names(node: ast.AST) -> list[str]:
+    names: list[str] = []
+    current: ast.AST | None = node
+    while True:
+        if isinstance(current, ast.Call):
+            current = current.func
+        elif isinstance(current, ast.Attribute):
+            names.append(current.attr)
+            current = current.value
+        elif isinstance(current, ast.Subscript):
+            names.append("__subscript__")
+            current = current.value
+        else:
+            break
+    names.reverse()
+    return names
+
+
+def _has_bound(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Slice):
+            return True
+        if isinstance(child, ast.Call):
+            if any(keyword.arg in BATCHING_KEYWORDS for keyword in child.keywords):
+                return True
+    return False
+
+
+def _is_queryset_expression(node: ast.AST) -> bool:
+    names = _chain_names(node)
+    if "objects" in names:
+        return True
+    return any(name in UNBOUNDED_QUERYSET_PRODUCERS for name in names) and any(
+        name in {"objects", "using", "get_model"} for name in names
+    )
+
+
+def scan_unbounded_backfill(tree: ast.Module, rel: str) -> list[Finding]:
+    """Scan a parsed migration AST for unbounded queryset loops and bulk writes."""
+
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            if _is_queryset_expression(node.iter) and not _has_bound(node.iter):
+                findings.append(
+                    Finding(
+                        gate="unbounded-backfill",
+                        path=rel,
+                        line=node.lineno,
+                        message="iterates a queryset with no slice or chunk bound",
+                        remediation=(
+                            "walk rows in bounded chunks using `.iterator(chunk_size=N)` "
+                            "or an explicit primary-key slice loop."
+                        ),
+                    )
+                )
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            for generator in node.generators:
+                if _is_queryset_expression(generator.iter) and not _has_bound(generator.iter):
+                    findings.append(
+                        Finding(
+                            gate="unbounded-backfill",
+                            path=rel,
+                            line=node.lineno,
+                            message="comprehension materializes a queryset with no bound",
+                            remediation=(
+                                "materialize in bounded chunks using `.iterator(chunk_size=N)` "
+                                "or an explicit slice."
+                            ),
+                        )
+                    )
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            terminal = node.func.attr
+            if terminal not in UNBOUNDED_BULK_WRITES:
+                continue
+            if not _is_queryset_expression(node.func.value):
+                continue
+            if _has_bound(node):
+                continue
+            findings.append(
+                Finding(
+                    gate="unbounded-backfill",
+                    path=rel,
+                    line=node.lineno,
+                    message=(
+                        f"`.{terminal}(...)` writes an unbounded queryset in a single statement"
+                    ),
+                    remediation=(
+                        f"pass `batch_size=` where `.{terminal}()` supports it, "
+                        "or drive updates from a bounded primary-key slice loop."
+                    ),
+                )
+            )
+    return findings
+
+
+def gate_unbounded_backfill(
+    root: Path,
+    *,
+    base: str | None = None,
+    added_files: Iterable[str] | None = None,
+    config: MultiDbConfig | None = None,
+) -> GateResult:
+    """Diff-scoped gate rejecting unbounded data backfills in newly added migrations.
+
+    Refuses to pass blind when neither ``base`` nor explicit ``added_files`` is supplied.
+    """
+
+    result = GateResult(gate="unbounded-backfill")
+    if added_files is None and not base:
+        result.findings.append(
+            Finding(
+                gate="unbounded-backfill",
+                path="<diff>",
+                line=0,
+                message=(
+                    "no --base given, so newly added migrations cannot be identified; "
+                    "this gate is diff-scoped and refuses to pass blind"
+                ),
+                remediation="re-run with `--base origin/main` or pass explicit `added_files`.",
+            )
+        )
+        return result
+
+    target_files = (
+        sorted(str(rel) for rel in added_files)
+        if added_files is not None
+        else added_migration_files(str(base), root, config=config)
+    )
+    result.scanned_files = len(target_files)
+    for rel in target_files:
+        path = root / rel
+        if not path.exists():
+            continue
+        tree = parse_source(path)
+        if tree is None or not _references_run_python(tree):
+            continue
+        result.findings.extend(scan_unbounded_backfill(tree, rel))
+    scope_desc = f"since {base}" if added_files is None else "from explicit diff set"
+    result.note = f"{len(target_files)} migration(s) added {scope_desc}"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Gate 5: literal-default-alias (diff-scoped)
+# ---------------------------------------------------------------------------
+
+
+def _is_default_alias_literal(node: ast.AST | None) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value == DEFAULT_ALIAS_LITERAL
+    )
+
+
+def _is_alias_expression(node: ast.AST) -> bool:
+    return isinstance(node, ast.Attribute) and node.attr in ALIAS_ATTRIBUTE_TAILS
+
+
+def _first_positional(node: ast.Call) -> ast.expr | None:
+    return node.args[0] if node.args else None
+
+
+def _is_transaction_atomic_call(
+    node: ast.Call,
+    tx_names: set[str],
+    direct_atomic: set[str],
+) -> bool:
+    return _is_atomic_target(node.func, tx_names, direct_atomic)
+
+
+def scan_literal_default_alias(tree: ast.Module) -> list[tuple[int, str]]:
+    """Return ``[(line, description), ...]`` for bare ``"default"`` in alias positions."""
+
+    tx_names, direct_atomic = _django_atomic_bindings(tree)
+    hits: dict[tuple[int, int], str] = {}
+
+    def record(literal: ast.AST, description: str) -> None:
+        key = (getattr(literal, "lineno", 0), getattr(literal, "col_offset", -1))
+        hits.setdefault(key, description)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for keyword in node.keywords:
+                if keyword.arg == "using" and _is_default_alias_literal(keyword.value):
+                    record(keyword.value, '`using="default"` keyword argument')
+            positional = _first_positional(node)
+            if positional is not None and _is_default_alias_literal(positional):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "using":
+                    record(positional, '`.using("default")` queryset alias')
+                elif _is_transaction_atomic_call(node, tx_names, direct_atomic):
+                    record(positional, '`transaction.atomic("default")` positional alias')
+            continue
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            literals = [value for value in node.values if _is_default_alias_literal(value)]
+            if literals and any(_is_alias_expression(value) for value in node.values):
+                record(literals[0], '`<alias expression> or "default"` fallback')
+            continue
+        if isinstance(node, ast.Subscript):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "connections"
+                and _is_default_alias_literal(node.slice)
+            ):
+                record(node.slice, '`connections["default"]` alias lookup')
+    return sorted({(line, description) for (line, _col), description in hits.items()})
+
+
+def _added_lines_from_diff(diff: str) -> dict[str, set[int]]:
+    added: dict[str, set[int]] = {}
+    current: str | None = None
+    for raw in diff.splitlines():
+        if raw.startswith("+++ "):
+            target = raw[4:].strip()
+            if target == "/dev/null":
+                current = None
+            elif target[:2] in ("a/", "b/"):
+                current = target[2:]
+            else:
+                current = target
+            continue
+        if raw.startswith("@@") and current is not None:
+            match = _HUNK_HEADER.match(raw)
+            if not match:
+                continue
+            start = int(match.group("start"))
+            count = 1 if match.group("count") is None else int(match.group("count"))
+            if count:
+                added.setdefault(current, set()).update(range(start, start + count))
+    return added
+
+
+def changed_source_lines(
+    base: str,
+    root: Path,
+    *,
+    config: MultiDbConfig | None = None,
+) -> dict[str, frozenset[int]]:
+    """Return ``{relative_path: frozenset(added_line_numbers)}`` authored since ``base``."""
+
+    cfg = config or MultiDbConfig()
+    try:
+        merge_base = _git(["merge-base", base, "HEAD"], root).strip() or base
+    except MultiDbSafetyError:
+        merge_base = base
+    diff = _git(["diff", "--unified=0", "--no-color", "--no-ext-diff", merge_base], root)
+    added = {
+        rel: lines
+        for rel, lines in _added_lines_from_diff(diff).items()
+        if _path_in_config_roots(rel, cfg)
+    }
+    for rel in _git(["ls-files", "--others", "--exclude-standard"], root).split():
+        if not _path_in_config_roots(rel, cfg):
+            continue
+        path = root / rel
+        try:
+            total = len(path.read_text(encoding="utf-8").splitlines())
+        except (OSError, UnicodeDecodeError):
+            continue
+        added.setdefault(rel, set()).update(range(1, total + 1))
+    return {rel: frozenset(lines) for rel, lines in sorted(added.items()) if lines}
+
+
+def gate_literal_default_alias(
+    root: Path,
+    *,
+    base: str | None = None,
+    changed_lines: Mapping[str, Iterable[int]] | None = None,
+    allowlist: Mapping[str, str] | None = None,
+    config: MultiDbConfig | None = None,
+) -> GateResult:
+    """Diff-scoped gate rejecting bare ``"default"`` literals in database-alias positions."""
+
+    allowed = dict(allowlist or {})
+    result = GateResult(gate="literal-default-alias")
+    if changed_lines is None and not base:
+        result.findings.append(
+            Finding(
+                gate="literal-default-alias",
+                path="<diff>",
+                line=0,
+                message=(
+                    "no --base given, so authored lines cannot be identified; "
+                    "this gate is diff-scoped and refuses to pass blind"
+                ),
+                remediation="re-run with `--base origin/main` or pass explicit `changed_lines`.",
+            )
+        )
+        return result
+
+    authored: dict[str, frozenset[int]] = (
+        {str(rel): frozenset(int(line) for line in lines) for rel, lines in changed_lines.items()}
+        if changed_lines is not None
+        else changed_source_lines(str(base), root, config=config)
+    )
+    result.scanned_files = len(authored)
+    for rel, lines in sorted(authored.items()):
+        path = root / rel
+        if not path.exists():
+            continue
+        tree = parse_source(path)
+        if tree is None:
+            continue
+        for line, description in scan_literal_default_alias(tree):
+            if line not in lines:
+                continue
+            if rel in allowed or f"{rel}:{line}" in allowed:
+                continue
+            result.findings.append(
+                Finding(
+                    gate="literal-default-alias",
+                    path=rel,
+                    line=line,
+                    message=(
+                        f'authored line uses the bare `"default"` literal as a database '
+                        f"alias ({description})"
+                    ),
+                    remediation=(
+                        "import `DEFAULT_DB_ALIAS` from `django.db` (or resolve the tenant "
+                        "alias dynamically), or add a reasoned allowlist entry."
+                    ),
+                )
+            )
+    total_lines = sum(len(lines) for lines in authored.values())
+    result.note = (
+        f"{total_lines} authored line(s) across {len(authored)} file(s); "
+        f"allowlist holds {len(allowed)} named site(s)"
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Gate 6: tenant-runtime-default-alias (whole-tree with AST-anchored identities)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class TenantRuntimeAliasSite:
+    """Stable AST-anchored site identity for a direct default-database pin."""
+
+    line: int
+    description: str
+    symbol: str
+    ordinal: int
+    anchor: str
+
+    def identity(self, path: str) -> str:
+        return f"{path}::{self.symbol}::{self.description}::{self.ordinal}::{self.anchor}"
+
+
+def _default_alias_import_names(tree: ast.Module) -> frozenset[str]:
+    names: set[str] = {"DEFAULT_DB_ALIAS"}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.module != "django.db":
+            continue
+        for imported in node.names:
+            if imported.name == "DEFAULT_DB_ALIAS":
+                names.add(imported.asname or imported.name)
+    return frozenset(names)
+
+
+def _is_direct_default_alias(node: ast.AST | None, names: frozenset[str]) -> bool:
+    if _is_default_alias_literal(node):
+        return True
+    if isinstance(node, ast.Name) and node.id in names:
+        return True
+    return isinstance(node, ast.Attribute) and node.attr == "DEFAULT_DB_ALIAS"
+
+
+def _symbol_ranges(tree: ast.Module) -> list[tuple[int, int, str]]:
+    ranges: list[tuple[int, int, str]] = []
+
+    def visit(nodes: Iterable[ast.stmt], prefix: str = "") -> None:
+        for node in nodes:
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            symbol = f"{prefix}.{node.name}" if prefix else node.name
+            end_line = getattr(node, "end_lineno", None) or node.lineno
+            ranges.append((node.lineno, end_line, symbol))
+            visit(node.body, symbol)
+
+    visit(tree.body)
+    return ranges
+
+
+def scan_tenant_runtime_default_alias_sites(tree: ast.Module) -> list[TenantRuntimeAliasSite]:
+    """Find every direct default-alias pin (``"default"`` or ``DEFAULT_DB_ALIAS``) with anchor."""
+
+    names = _default_alias_import_names(tree)
+    tx_names, direct_atomic = _django_atomic_bindings(tree)
+    parents = {
+        id(child): parent
+        for parent in ast.walk(tree)
+        for child in ast.iter_child_nodes(parent)
+    }
+    sibling_context: dict[int, tuple[str, str]] = {}
+    for parent in ast.walk(tree):
+        for _field, value in ast.iter_fields(parent):
+            if (
+                not isinstance(value, list)
+                or not value
+                or not all(isinstance(item, ast.stmt) for item in value)
+            ):
+                continue
+            dumps = [ast.unparse(item) for item in value]
+            for index, statement in enumerate(value):
+                before = dumps[index - 1] if index else "<start>"
+                after = dumps[index + 1] if index + 1 < len(dumps) else "<end>"
+                sibling_context[id(statement)] = (before, after)
+
+    hits: dict[tuple[int, int], tuple[str, str]] = {}
+
+    def record(alias_node: ast.AST, description: str) -> None:
+        key = (getattr(alias_node, "lineno", 0), getattr(alias_node, "col_offset", -1))
+        statement: ast.AST = alias_node
+        while not isinstance(statement, ast.stmt) and id(statement) in parents:
+            statement = parents[id(statement)]
+        statement_dump = ast.unparse(statement)
+        before, after = sibling_context.get(id(statement), ("<start>", "<end>"))
+        anchor = hashlib.sha256(
+            f"{before}\n{statement_dump}\n{after}".encode()
+        ).hexdigest()[:16]
+        hits.setdefault(key, (description, anchor))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for keyword in node.keywords:
+                if keyword.arg == "using" and _is_direct_default_alias(keyword.value, names):
+                    record(keyword.value, "direct default `using=` alias")
+            positional = _first_positional(node)
+            if positional is not None and _is_direct_default_alias(positional, names):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "using":
+                    record(positional, "direct default queryset `.using(...)` alias")
+                elif _is_transaction_atomic_call(node, tx_names, direct_atomic):
+                    record(positional, "direct default `transaction.atomic(...)` alias")
+            continue
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            defaults = [value for value in node.values if _is_direct_default_alias(value, names)]
+            if defaults and any(_is_alias_expression(value) for value in node.values):
+                record(defaults[0], "direct default alias fallback")
+            continue
+        if isinstance(node, ast.Subscript):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "connections"
+                and _is_direct_default_alias(node.slice, names)
+            ):
+                record(node.slice, "direct default `connections[...]` alias lookup")
+
+    ranges = _symbol_ranges(tree)
+    ordinals: dict[tuple[str, str], int] = {}
+    sites: list[TenantRuntimeAliasSite] = []
+    for (line, _col), (description, anchor) in sorted(hits.items()):
+        enclosing = [item for item in ranges if item[0] <= line <= item[1]]
+        symbol = min(enclosing, key=lambda item: item[1] - item[0])[2] if enclosing else "<module>"
+        ordinal_key = (symbol, description)
+        ordinal = ordinals.get(ordinal_key, 0) + 1
+        ordinals[ordinal_key] = ordinal
+        sites.append(TenantRuntimeAliasSite(line, description, symbol, ordinal, anchor))
+    return sites
+
+
+def gate_tenant_runtime_default_alias(
+    root: Path,
+    *,
+    exceptions: Mapping[str, str] | None = None,
+    baseline: Mapping[str, str] | None = None,
+    config: MultiDbConfig | None = None,
+) -> GateResult:
+    """Whole-tree gate rejecting direct default-database pins in tenant runtime code."""
+
+    cfg = config or MultiDbConfig()
+    reviewed = dict(exceptions or {})
+    frozen = dict(baseline or {})
+    result = GateResult(gate="tenant-runtime-default-alias")
+    live: set[str] = set()
+    live_debt: set[str] = set()
+    excluded_tests = 0
+    excluded_migrations = 0
+
+    for entry, reason in sorted({**frozen, **reviewed}.items()):
+        if not str(reason).strip():
+            result.findings.append(
+                Finding(
+                    gate=result.gate,
+                    path=entry.split("::", 1)[0],
+                    line=0,
+                    message="retained direct-default site has no written reason",
+                    remediation="state the exception or debt reason, or remove the entry.",
+                )
+            )
+
+    for path in iter_python_sources(root, cfg):
+        rel = relative_path(path, root)
+        if is_test_path(rel):
+            excluded_tests += 1
+            continue
+        if is_migration_path(rel):
+            excluded_migrations += 1
+            continue
+        tree = parse_source(path)
+        if tree is None:
+            continue
+        result.scanned_files += 1
+        for site in scan_tenant_runtime_default_alias_sites(tree):
+            identity = site.identity(rel)
+            service_key = f"{rel}::*"
+            matched = (
+                identity
+                if identity in reviewed
+                else service_key
+                if service_key in reviewed
+                else None
+            )
+            if matched is not None:
+                live.add(matched)
+                continue
+            if identity in frozen:
+                live_debt.add(identity)
+                continue
+            result.findings.append(
+                Finding(
+                    gate=result.gate,
+                    path=rel,
+                    line=site.line,
+                    message=f"tenant runtime operation uses a {site.description}",
+                    remediation=(
+                        "resolve the alias through `current_tenant_db_alias()`, or add the "
+                        f"stable site identity `{identity}` to exceptions with a written reason."
+                    ),
+                )
+            )
+
+    stale = sorted(set(reviewed) - live)
+    stale_debt = sorted(set(frozen) - live_debt)
+    result.vacuous_allowlist_entries = tuple(stale)
+    result.exempted_by_path = excluded_tests + excluded_migrations
+    summary = (
+        f"{result.scanned_files} runtime file(s) scanned; "
+        f"{excluded_tests} test file(s) and {excluded_migrations} migration file(s) excluded; "
+        f"{len(live)} live and {len(stale)} stale reviewed exception(s); "
+        f"{len(live_debt)}/{len(frozen)} pre-existing debt site(s) remain"
+    )
+    lines = [summary]
+    lines.extend(f"live exception: {entry} ({reviewed[entry]})" for entry in sorted(live))
+    lines.extend(f"stale exception: {entry} (suppressed nothing)" for entry in stale)
+    lines.extend(f"retired debt: {entry}" for entry in stale_debt)
+    result.note = "\n".join(lines)
+    return result
 
 
 def render_gate_report(results: Sequence[GateResult]) -> str:

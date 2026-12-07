@@ -24,14 +24,25 @@ from pg_rls_shield import (
     MultiDbConfig,
     Probe,
     ReadTripwire,
+    RlsTriggerFacts,
+    TenantConnectionError,
+    TenantTier,
     TripwireConfig,
     UnboundTenantReadError,
+    bind_tenant_database,
+    build_pooler_database_config,
+    current_tenant_db_alias,
     evaluate_migration_guard,
     gate_atomic_using,
     gate_bare_connection,
+    gate_runpython_model_import,
+    gate_tenant_runtime_default_alias,
+    release_tenant_db_binding,
+    render_ensure_rls_trigger_sql,
     render_report,
     run_probes,
     run_task_bind_census,
+    verify_ensure_rls_trigger,
 )
 
 
@@ -293,6 +304,60 @@ def demo_migration_guard_and_differential() -> None:
     )
     print(render_report(report.results))
     assert report.has_defects
+
+    print("\n--- Check 6: Connection manager seam, extended AST gates, and RLS event trigger ---")
+    try:
+        build_pooler_database_config(
+            {
+                "host": "pooler.internal",
+                "port": 5432,
+                "user": "app",
+                "password": "synthetic-password",
+                "dbname": "tenant",
+            }
+        )
+    except TenantConnectionError:
+        print("Supavisor guard: refused :5432 session-mode port")
+    else:
+        raise AssertionError("expected :5432 refusal")
+
+    try:
+        with bind_tenant_database(
+            tier=TenantTier.DEDICATED,
+            tenant_id="tenant-7",
+            alias_resolver=lambda _t: (_ for _ in ()).throw(
+                TenantConnectionError("resolver offline")
+            ),
+        ):
+            pass
+    except TenantConnectionError:
+        try:
+            current_tenant_db_alias()
+        except TenantConnectionError:
+            print("tri-state ContextVar: stayed REFUSING after failed dedicated bind")
+        else:
+            raise AssertionError("expected refusing tri-state")
+        finally:
+            release_tenant_db_binding()
+
+    sql = render_ensure_rls_trigger_sql()
+    assert "CREATE EVENT TRIGGER ensure_rls" in sql
+    verdict = verify_ensure_rls_trigger(
+        RlsTriggerFacts(
+            function_present=True,
+            function_security_definer=True,
+            function_search_path="pg_catalog",
+            function_body_md5="demo_md5",
+            trigger_present=True,
+            trigger_event="ddl_command_end",
+            trigger_enabled="O",
+            trigger_tags=("CREATE TABLE", "CREATE TABLE AS", "SELECT INTO"),
+            tables_total=12,
+            tables_rls_on=12,
+        )
+    )
+    assert verdict.ok
+    print("DDL event trigger: rendered idempotent SQL and verified healthy catalog posture")
     print("\nDEMO OK")
 
 
@@ -300,6 +365,30 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmpdir:
         base = Path(tmpdir)
         demo_multi_db_ast(base / "multi_db")
+        _write(
+            base / "ext_ast",
+            "app/billing/migrations/0002_bad.py",
+            """
+            from django.db import migrations
+            from billing.models import Invoice
+            class Migration(migrations.Migration):
+                operations = [migrations.RunPython(lambda a, s: None)]
+            """,
+        )
+        _write(base / "ext_ast", "app/billing/__init__.py", "")
+        _write(
+            base / "ext_ast",
+            "app/billing/runtime.py",
+            """
+            from django.db import DEFAULT_DB_ALIAS, transaction
+            def run():
+                with transaction.atomic(using=DEFAULT_DB_ALIAS):
+                    pass
+            """,
+        )
+        ext_cfg = MultiDbConfig(search_paths=("app",))
+        assert not gate_runpython_model_import(base / "ext_ast", config=ext_cfg).ok
+        assert not gate_tenant_runtime_default_alias(base / "ext_ast", config=ext_cfg).ok
         demo_task_bind_census(base / "workers")
         demo_read_tripwire()
         demo_migration_guard_and_differential()

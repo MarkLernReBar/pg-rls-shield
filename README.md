@@ -2,11 +2,11 @@
 
 **Stop silent zero-row bugs, bypassed Django database routers, and unsafe DDL credentials before you drop `BYPASSRLS` in multi-tenant PostgreSQL.**
 
-`pg-rls-shield` pairs two pure-AST Django multi-DB gates, an AST Celery task-bind census, an over-reporting SQL read-tripwire with a PostgreSQL `scan.l` DDL classifier, a fail-closed DDL provenance guard, and a `NOBYPASSRLS` differential test runner using only the Python 3.11+ standard library and an optional `[django]` extra.
+`pg-rls-shield` pairs six pure-AST Django migration and multi-DB routing gates, a tri-state tenant DB connection manager seam with savepoint-safe statement timeouts, a PostgreSQL DDL `EVENT TRIGGER` auto-RLS template and verifier, an AST Celery task-bind census, an over-reporting SQL read-tripwire with a PostgreSQL `scan.l` DDL classifier, a fail-closed DDL provenance guard, and a `NOBYPASSRLS` differential test runner using only the Python 3.11+ standard library and an optional `[django]` extra.
 
 [![CI](https://github.com/MarkLernReBar/pg-rls-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/pg-rls-shield/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Tests: 118 passed](https://img.shields.io/badge/tests-118%20passed-brightgreen)
+![Tests: 133 passed](https://img.shields.io/badge/tests-133%20passed-brightgreen)
 ![Dependencies: stdlib only](https://img.shields.io/badge/deps-stdlib%20only-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
@@ -19,6 +19,8 @@
 | Stale `django.db.connection` allowlists hiding routing bugs | Allowlist files with a bare list of paths and skip `tests/` wholesale. Stale entries never expire, and no one remembers what each exemption suppresses. | `gate_bare_connection` rejects any entry missing a written reason, flags vacuous entries as `[SUPPRESSED NOTHING]`, counts every path-exempted file, and scans routed `models.py` files even inside `tests/`. |
 | Background tasks binding the DB alias without the RLS GUC | Treat physical database routing as proof of RLS safety, or grep for binder names inside task bodies and miss decorators or internal-only helper calls. | `run_task_bind_census` computes module-qualified call graphs and class hierarchies to a fixpoint, separating `can_bind_alias` from `can_bind_guc`, crediting only enclosing scopes (decorators, `with`, direct-call binders), and flagging segmented task bases. |
 | Unsafe migration roles, client-side timeouts, and vacuous RLS tests | Check `SHOW lock_timeout` (which passes on `-c lock_timeout=`) and run RLS tests as `postgres`, where superuser or table-owner status bypasses every policy. | `evaluate_migration_guard` checks `(session_user, current_user)`, allowlisted `pg_db_role_setting` provenance (`user`, `database`, `database user`), timeout bounds, and RLS table ownership. `non_owner_role` and `run_probes` prove row counts move under a `NOBYPASSRLS` non-owner role. |
+| Direct model imports, unbounded backfills, and hardcoded default pins | Import live models in `RunPython`, update full tables in one statement, or pin tenant runtime paths to `"default"` or `DEFAULT_DB_ALIAS`. | `gate_runpython_model_import`, diff-scoped `gate_unbounded_backfill`, diff-scoped `gate_literal_default_alias`, and whole-tree AST-anchored `gate_tenant_runtime_default_alias` block unsafe migrations and hardcoded shared-DB pins in CI. |
+| Dedicated-to-shared DB fallback, pooler session leaks, and unprotected new tables | Catch a tenant bind error and continue on `"default"`, connect through Supavisor `:5432`, or create new `public` tables with RLS off. | `BoundTenantDatabase` stays refusing across failed binds until `release_tenant_db_binding()`, `TenantAliasRegistry` splits `app` and `migrator` namespaces and refuses `:5432`, `pg_statement_timeout` avoids masking `57014` with `25P02`, and `rls_trigger` renders and verifies a `ddl_command_end` auto-RLS event trigger. |
 
 ## Verify in 30 seconds
 
@@ -177,6 +179,14 @@ Call edges are keyed by `(module, name)` and resolved only through local definit
 - `bound_rows == 0` yields `undecidable` so an empty fixture never fabricates a defect or launders a pass.
 - Every report prints `sites exercised: N` alongside counts so a zero finding count is always read against its denominator.
 
+### 6. Tri-state connection manager seam and savepoint-safe timeouts (`connection_manager.py`)
+
+`BoundTenantDatabase(tier, alias)` stores a tri-state token in one `ContextVar` separating unbound contexts, shared-tier tenants, resolved dedicated tenants, and unresolved dedicated tenants. If a dedicated bind raises before entering the `with` block, the ContextVar stays refusing inside the caller's recovery handler until `release_tenant_db_binding()` clears it. `TenantAliasRegistry` separates `app` (`tenant_<hash>`) and `migrator` (`tenant_migrator_<hash>`) alias namespaces, rejects cross-class credential smuggling, and refuses Supavisor `:5432` session-mode ports in favor of `:6543`. `pg_statement_timeout` sets `statement_timeout` inside a savepoint and restores it only on normal exit after `yield`, preventing `25P02` errors from masking PostgreSQL `57014` cancellations.
+
+### 7. PostgreSQL DDL auto-RLS event trigger (`rls_trigger.py`)
+
+`render_ensure_rls_trigger_sql()` renders an idempotent `SECURITY DEFINER` function (`SET search_path TO 'pg_catalog'`) and guarded `CREATE EVENT TRIGGER ensure_rls ON ddl_command_end` covering `CREATE TABLE`, `CREATE TABLE AS`, and `SELECT INTO`. Every new table in `public` starts with RLS enabled and zero policies (deny-all for non-bypassing roles) until classified. `verify_ensure_rls_trigger()` checks catalog facts for function security settings, enabled state, tag completeness, cross-environment `body_md5` parity, and policy-less or RLS-off tables.
+
 ## CLI reference
 
 Install the package to expose the `pg-rls-shield` entry point (or run `python3 -m pg_rls_shield.cli`):
@@ -201,22 +211,23 @@ pg-rls-shield check-migration --facts facts.json \
 
 ## Explicit non-goals
 
-- **Does not manage connection pools or DSNs.** `pg-rls-shield` inspects connections, SQL, and ASTs without mutating `DATABASES` or crafting credentials.
 - **Does not prove query semantics when bound.** The tripwire proves a bind was recorded for the active transaction, and the differential probe proves row counts move with the bind. Neither replaces authorization unit tests.
-- **Does not require Django or PostgreSQL at import time.** All core AST gates, SQL classifiers, policy evaluators, and differential classifiers run on Python 3.11+ stdlib. Install `pg-rls-shield[django]` only when wiring Django signals.
+- **Does not require Django or PostgreSQL at import time.** All core AST gates, SQL classifiers, connection-manager contracts, trigger verifiers, policy evaluators, and differential classifiers run on Python 3.11+ stdlib. Install `pg-rls-shield[django]` only when wiring Django signals.
 
 ## Layout
 
 ```text
 src/pg_rls_shield/
-  read_tripwire.py     # SQL read-tripwire (log/refuse), PG scan.l DDL lexer, Django signal hook
-  task_bind_census.py  # Pure-AST Celery task-bind census (alias vs RLS GUC, content-hashed LRU)
-  multi_db_ast.py      # Pure-AST atomic-using ratchet and bare-connection allowlist audit
-  migration_guard.py   # Fail-closed DDL provenance guard (pg_db_role_setting + table ownership)
-  rls_differential.py  # NOBYPASSRLS non_owner_role manager and differential probe classifier
-  cli.py               # Unified CLI for all offline checks
-examples/demo.py       # Offline 5-check demonstration running in under 1s
-tests/                 # 118 offline unit tests covering all five modules and the CLI
+  read_tripwire.py       # SQL read-tripwire (log/refuse), PG scan.l DDL lexer, Django signal hook
+  task_bind_census.py    # Pure-AST Celery task-bind census (alias vs RLS GUC, content-hashed LRU)
+  multi_db_ast.py        # 6 pure-AST migration and multi-DB routing gates with AST-anchored sites
+  connection_manager.py  # Tri-state ContextVar, app vs migrator registry, :6543 guard, savepoint timeout
+  rls_trigger.py         # PostgreSQL ddl_command_end auto-RLS EVENT TRIGGER SQL renderer and verifier
+  migration_guard.py     # Fail-closed DDL provenance guard (pg_db_role_setting + table ownership)
+  rls_differential.py    # NOBYPASSRLS non_owner_role manager and differential probe classifier
+  cli.py                 # Unified CLI for offline checks
+examples/demo.py         # Offline 6-check demonstration running in under 1s
+tests/                   # 133 offline unit tests covering all modules and the CLI
 ```
 
 <!-- PORTFOLIO_STACK_START -->
