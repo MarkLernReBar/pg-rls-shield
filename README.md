@@ -233,17 +233,19 @@ tests/                   # 133 offline unit tests covering all modules and the C
 <!-- PORTFOLIO_STACK_START -->
 ## Part of the Proof-Carrying Agents stack
 
-This repository belongs to **Layer 5. Agentic software governance and CI security** in Mark Lerner's open-source [Proof-Carrying Agents portfolio](https://github.com/MarkLernReBar). Every repository replaces prompt guesswork with a mechanical check you can verify offline.
+This repository belongs to **Layer 5. Agentic software governance, release gates, and CI security** in Mark Lerner's open-source [Proof-Carrying Agents portfolio](https://github.com/MarkLernReBar). Every repository replaces prompt guesswork with a mechanical check you can verify offline.
 
 | Repository | Mechanical guarantee |
 | --- | --- |
-| [phactory](https://github.com/MarkLernReBar/phactory) | Git-native agent ownership policy compiler, HTML simulation, and SHA-256 review packets |
-| [arch-check](https://github.com/MarkLernReBar/arch-check) | Executable AST tier boundaries, claim-verified YAML docs, and silent-exception baselines |
+| [phactory](https://github.com/MarkLernReBar/phactory) | Git-native agent ownership compiler, SHA-256 review packets, exact-head merge-queue finalizer, and behavioral-claims conflict guard |
+| [jsx-ui-contract-guard](https://github.com/MarkLernReBar/jsx-ui-contract-guard) | Zero-browser TypeScript AST CI gate banning inert React buttons, raw visual tokens, and design-system drift with downward-only ratchets |
+| [deliverable-release-gate](https://github.com/MarkLernReBar/deliverable-release-gate) | Fail-closed release harness proving HTML-to-workbook metric parity, citation completeness, SHA-256 sealing, and formula-safe XLSX export |
+| [arch-check](https://github.com/MarkLernReBar/arch-check) | Executable AST tier boundaries, singular-authority owner gates, claim-verified YAML docs, and silent-exception baselines |
 | [proof-closure-pin](https://github.com/MarkLernReBar/proof-closure-pin) | Stdlib AST import-closure test caching and adversarial PR eval-tamper pinning |
-| **pg-rls-shield** (this repo) | Pre-cutover PostgreSQL RLS SQL tripwire, AST Celery census, and multi-DB routing gates |
+| **pg-rls-shield** (this repo) | PostgreSQL RLS SQL tripwire, 6 AST multi-DB/migration gates, tri-state Supavisor manager, and DDL auto-RLS event triggers |
 | [devflow-agent-factory](https://github.com/MarkLernReBar/devflow-agent-factory) | Multi-IDE agent pack projector (Cursor, Claude, Codex, OpenCode) and YAML model router |
 
-Explore all 6 layers and the complete architecture map on the [MarkLernReBar profile](https://github.com/MarkLernReBar).
+Explore all 6 layers and the complete 50-repository architecture map on the [MarkLernReBar profile](https://github.com/MarkLernReBar).
 <!-- PORTFOLIO_STACK_END -->
 
 ## License
